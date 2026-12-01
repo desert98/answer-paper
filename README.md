@@ -1,6 +1,8 @@
-# study · 通用答题系统（第一版）
+# answer-paper · 通用答题系统（第一版）
 
 把成批题目渲染成一张可作答的纸，把作答原样交回。与学科无关，与对话系统解耦。
+
+> 仓库名 `answer-paper` 指用户面前那张纸；命令行仍叫 `study`。
 
 - 开发依据：`study-system-design.md`（契约、边界、验收标准）
 - 交付物 1：`bin/study`（Python 3 单文件，无第三方依赖）+ `app/`（手写 HTML/CSS/JS，无构建）
