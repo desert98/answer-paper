@@ -1,0 +1,14 @@
+# 运行时数据（不进仓库）
+rounds/
+state.json
+.server.log
+install.log
+.chrome-profile/
+
+# 本地杂项
+__pycache__/
+*.pyc
+.DS_Store
+.cdp*/
+.shot-profile/
+shot*.png

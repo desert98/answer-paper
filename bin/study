@@ -1,0 +1,977 @@
+#!/usr/bin/env python3
+"""study — 通用答题系统（单文件 CLI + 本地服务 + 静态前端）。
+
+只做四件事：接收 round.json、起服务并拉起窗口、持续收集作答落盘、把 result.json 原样交出。
+不做教学判断、不存掌握度、不判产出题。
+
+用法:
+  study inject <round.json>
+  study read   <round_id>
+  study close  <round_id>
+  study status
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import datetime
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+def _xdg(var, fallback):
+    return Path(os.environ.get(var) or os.path.expanduser(fallback))
+
+
+# 程序：跟着脚本走（安装脚本把它放在 ~/.local/lib/study）
+PROGRAM_DIR = Path(__file__).resolve().parent.parent
+APP = PROGRAM_DIR / "app"
+
+# 数据 / 状态 / 缓存：XDG 三处分开。升级只替换程序，答案不受影响。
+DATA_HOME = Path(os.environ.get("STUDY_HOME")
+                 or (_xdg("XDG_DATA_HOME", "~/.local/share") / "study"))
+STATE_HOME = _xdg("XDG_STATE_HOME", "~/.local/state") / "study"
+CACHE_HOME = _xdg("XDG_CACHE_HOME", "~/.cache") / "study"
+
+ROUNDS = DATA_HOME / "rounds"
+STATE = DATA_HOME / "state.json"
+SERVER_LOG = STATE_HOME / "server.log"
+PROFILE = CACHE_HOME / "chrome-profile"
+
+CONTRACT = 1
+MAX_ITEMS = 13          # 一轮题量上限（用户要求「13 题以下」）
+WINDOW_WIDTH = 907      # 用户指定；窗口可自由拉伸
+WINDOW_HEIGHT = 704
+ROUND_ID_RE = re.compile(r"^[a-z0-9-]+$")
+TYPES = ("choice", "fill", "sentence", "essay")
+CHROME_CANDIDATES = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "microsoft-edge",
+)
+
+EXIT_OK = 0
+EXIT_MISSING = 1
+EXIT_CONTRACT = 2
+EXIT_INVALID = 3
+EXIT_SERVICE = 4
+
+
+# --------------------------------------------------------------------------
+# 基础设施
+# --------------------------------------------------------------------------
+
+def die(code, msg):
+    sys.stderr.write("study: %s\n" % msg)
+    sys.exit(code)
+
+
+class InvalidRound(Exception):
+    """round.json 校验失败（退出码 3）。"""
+
+
+class ContractTooNew(Exception):
+    """契约主版本高于本工具（退出码 2）。"""
+
+
+def atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def prune_rounds(keep=None):
+    """删掉这一轮之外的所有轮次目录（不做多轮并存）。"""
+    removed = []
+    if not ROUNDS.is_dir():
+        return removed
+    for d in sorted(ROUNDS.iterdir()):
+        if not d.is_dir() or d.name == keep:
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            removed.append(d.name)
+    return removed
+
+
+def round_dir(round_id):
+    return ROUNDS / round_id
+
+
+def sandbox_kill_risk():
+    """当前进程是否处在 bwrap --die-with-parent 沙箱里：自启的后台服务会在调用结束被回收。"""
+    try:
+        with open("/proc/1/cmdline", "rb") as f:
+            parts = f.read().split(b"\0")
+    except OSError:
+        return False
+    return bool(parts) and parts[0].endswith(b"bwrap") and b"--die-with-parent" in parts
+
+
+def http_json(url, payload=None, timeout=3.0):
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+    return json.loads(raw) if raw.strip() else {}
+
+
+# --------------------------------------------------------------------------
+# 契约校验
+# --------------------------------------------------------------------------
+
+def validate_round(data):
+    if not isinstance(data, dict):
+        raise InvalidRound("顶层必须是 JSON 对象")
+
+    if "contract" not in data:
+        raise InvalidRound("contract: 缺失（必填，整数主版本）")
+    contract = data["contract"]
+    if isinstance(contract, bool) or not isinstance(contract, int):
+        raise InvalidRound("contract: 必须是整数，收到 %r" % (contract,))
+    if contract > CONTRACT:
+        raise ContractTooNew(
+            "contract: 收到版本 %d，本工具支持 %d（拒绝渲染，请升级工具）" % (contract, CONTRACT)
+        )
+
+    round_id = data.get("round_id")
+    if not isinstance(round_id, str) or not round_id:
+        raise InvalidRound("round_id: 缺失或不是字符串")
+    if not ROUND_ID_RE.match(round_id):
+        raise InvalidRound("round_id: %r 不合法，只允许 [a-z0-9-]+" % round_id)
+
+    title = data.get("title")
+    if title is not None and not isinstance(title, str):
+        raise InvalidRound("title: 必须是字符串")
+
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        raise InvalidRound("items: 必须是非空数组")
+    if len(items) > MAX_ITEMS:
+        raise InvalidRound(
+            "items: 一轮最多 %d 题，收到 %d 题（请拆成两轮）" % (MAX_ITEMS, len(items))
+        )
+
+    seen = set()
+    for i, item in enumerate(items):
+        where = "items[%d]" % i
+        if not isinstance(item, dict):
+            raise InvalidRound("%s: 必须是对象" % where)
+        iid = item.get("id")
+        if not isinstance(iid, str) or not iid:
+            raise InvalidRound("%s.id: 缺失或不是字符串" % where)
+        if iid in seen:
+            raise InvalidRound("%s.id: %r 在同一轮内重复" % (where, iid))
+        seen.add(iid)
+
+        itype = item.get("type")
+        if itype not in TYPES:
+            raise InvalidRound(
+                "%s.type: %r 不支持（仅 choice / fill / sentence / essay）" % (where, itype)
+            )
+        prompt = item.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise InvalidRound("%s.prompt: 缺失或为空" % where)
+
+        if itype == "choice":
+            options = item.get("options")
+            if not isinstance(options, list) or not options:
+                raise InvalidRound("%s.options: choice 题必须是非空字符串数组" % where)
+            for j, opt in enumerate(options):
+                if not isinstance(opt, str) or not opt:
+                    raise InvalidRound("%s.options[%d]: 必须是非空字符串" % (where, j))
+            key = item.get("key")
+            if not isinstance(key, str) or not key:
+                raise InvalidRound("%s.key: choice 题必须给出标准答案" % where)
+            if key not in options:
+                raise InvalidRound(
+                    "%s.key: %r 不在 options %r 中" % (where, key, options)
+                )
+        elif itype == "fill":
+            key = item.get("key")
+            if not isinstance(key, str) or not key.strip():
+                raise InvalidRound("%s.key: fill 题必须给出标准答案" % where)
+            accept = item.get("accept")
+            if accept is not None:
+                if not isinstance(accept, list) or any(
+                    not isinstance(a, str) for a in accept
+                ):
+                    raise InvalidRound("%s.accept: 必须是字符串数组" % where)
+
+        if item.get("target") is not None and not isinstance(item["target"], str):
+            raise InvalidRound("%s.target: 必须是字符串" % where)
+        if item.get("min_words") is not None and (
+            isinstance(item["min_words"], bool) or not isinstance(item["min_words"], int)
+        ):
+            raise InvalidRound("%s.min_words: 必须是整数" % where)
+        if item.get("reference") is not None and not isinstance(item["reference"], str):
+            raise InvalidRound("%s.reference: 必须是字符串或 null" % where)
+
+    return data
+
+
+# --------------------------------------------------------------------------
+# 判分（§5.3 建议默认值）
+# --------------------------------------------------------------------------
+
+def normalize(text):
+    s = text if isinstance(text, str) else ""
+    s = s.strip()
+    s = re.sub(r"\s+", " ", s)
+    s = s.replace("\u2019", "'").replace("\u2018", "'")
+    s = s.replace("\u201c", '"').replace("\u201d", '"')
+    s = s.rstrip(".!?")
+    return s.casefold()
+
+
+def grade_item(item, answer):
+    itype = item["type"]
+    answer = answer if isinstance(answer, str) else ""
+    if itype == "choice":
+        return answer == item["key"]
+    if itype == "fill":
+        candidates = [item["key"]] + [
+            a for a in (item.get("accept") or []) if a != item["key"]
+        ]
+        norm = normalize(answer)
+        return any(norm == normalize(c) for c in candidates)
+    return None
+
+
+def build_result(round_data, answers):
+    """answers: {item_id: your_answer} → result.json 字典。"""
+    out_items = []
+    for item in round_data["items"]:
+        raw = answers.get(item["id"], "")
+        your_answer = raw if isinstance(raw, str) else ""
+        correct = grade_item(item, your_answer)
+        entry = {"id": item["id"], "type": item["type"], "your_answer": your_answer}
+        entry["correct"] = correct
+        if correct is not None:
+            entry["key"] = item["key"]
+        out_items.append(entry)
+    return {
+        "contract": CONTRACT,
+        "round_id": round_data["round_id"],
+        "updated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "items": out_items,
+    }
+
+
+# --------------------------------------------------------------------------
+# 窗口（Chrome app 模式）
+# --------------------------------------------------------------------------
+
+def chrome_bin():
+    for name in CHROME_CANDIDATES:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def screen_size():
+    """读屏幕尺寸用于把窗口摆到正中。读不到就返回 None（不传位置，让合成器决定）。"""
+    try:
+        out = subprocess.run(
+            ["xrandr", "--current"], capture_output=True, text=True, timeout=3
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"current\s+(\d+)\s*x\s+(\d+)", out)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def reset_window_placement():
+    """Chrome 会按 profile 里记下的窗口位置恢复尺寸，导致 --window-size 只在首次生效。
+    每次拉窗口前把 placement 清掉，让 907×704 每次都是真的。"""
+    prefs = PROFILE / "Default" / "Preferences"
+    if not prefs.is_file():
+        return
+    try:
+        data = json.loads(prefs.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    browser = data.get("browser")
+    if not isinstance(browser, dict):
+        return
+    changed = False
+    for key in ("app_window_placement", "window_placement", "browser_window_placement"):
+        if key in browser:
+            del browser[key]
+            changed = True
+    if changed:
+        atomic_write_text(prefs, json.dumps(data, separators=(",", ":")))
+
+
+class Service:
+    """本地服务。窗口句柄只存在于服务进程内存中。"""
+
+    def __init__(self, port):
+        self.port = port
+        self.windows = {}
+        self.lock = threading.Lock()
+
+    def close_window(self, round_id):
+        with self.lock:
+            proc = self.windows.pop(round_id, None)
+        if proc is None:
+            return False
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        return True
+
+    def close_all(self, keep=None):
+        with self.lock:
+            ids = [rid for rid in self.windows if rid != keep]
+        closed = []
+        for rid in ids:
+            if self.close_window(rid):
+                closed.append(rid)
+        return closed
+
+    def open_window(self, round_id):
+        self.close_all()
+        time.sleep(0.2)            # 让旧窗口把 Preferences 写完
+        reset_window_placement()
+        binary = chrome_bin()
+        if not binary:
+            raise RuntimeError(
+                "未找到 Chrome / Chromium（尝试过: %s）。"
+                "请安装 google-chrome，或手动用 `firefox --kiosk http://127.0.0.1:%d/round/%s` 打开"
+                % (", ".join(CHROME_CANDIDATES), self.port, round_id)
+            )
+        PROFILE.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            binary,
+            "--app=http://127.0.0.1:%d/round/%s" % (self.port, round_id),
+            "--user-data-dir=%s" % PROFILE,
+            "--window-size=%d,%d" % (WINDOW_WIDTH, WINDOW_HEIGHT),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-session-crashed-bubble",
+            "--disable-features=Translate",
+        ]
+        # 居中：Wayland 下客户端无权摆窗（--window-position 被合成器忽略），
+        # 走 XWayland 才能定位。读不到屏幕尺寸就退回默认合成器摆放。
+        size = screen_size()
+        if size:
+            sw, sh = size
+            cmd.append("--ozone-platform=x11")
+            cmd.append("--window-position=%d,%d" % (
+                max(0, (sw - WINDOW_WIDTH) // 2),
+                max(0, (sh - WINDOW_HEIGHT) // 2),
+            ))
+
+        debug_port = os.environ.get("STUDY_DEBUG_PORT")
+        if debug_port:
+            cmd.append("--remote-debugging-port=%s" % debug_port)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        with self.lock:
+            self.windows[round_id] = proc
+        return proc.pid
+
+    def status(self):
+        with self.lock:
+            windows = {
+                rid: {"pid": p.pid, "alive": p.poll() is None}
+                for rid, p in self.windows.items()
+            }
+        return {
+            "running": True,
+            "port": self.port,
+            "pid": os.getpid(),
+            "current_round": (read_json(STATE) or {}).get("current_round"),
+            "windows": windows,
+        }
+
+
+SERVICE = None
+
+
+# --------------------------------------------------------------------------
+# HTTP 服务
+# --------------------------------------------------------------------------
+
+STATIC_FILES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/app.css": "app.css",
+    "/app.js": "app.js",
+}
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "study"
+
+    def log_message(self, fmt, *args):  # 静默
+        pass
+
+    # -- helpers -----------------------------------------------------------
+    def _send(self, status, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, status, obj):
+        self._send(status, json.dumps(obj, ensure_ascii=False, indent=2))
+
+    def _read_body(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        return self.rfile.read(length) if length else b""
+
+    def _parts(self):
+        path = self.path.split("?", 1)[0]
+        return [p for p in path.split("/") if p]
+
+    # -- routing -----------------------------------------------------------
+    def do_GET(self):
+        parts = self._parts()
+        if not parts:
+            return self._serve_static("index.html")
+        head = parts[0]
+
+        if head in ("app.css", "app.js", "index.html"):
+            return self._serve_static(head)
+        if head == "round" and len(parts) == 2:
+            return self._serve_static("index.html")
+        if head == "api" and len(parts) == 2 and parts[1] == "state":
+            return self._api_state()
+        if head == "api" and len(parts) == 3 and parts[1] == "round":
+            return self._api_round(parts[2])
+        return self._json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        parts = self._parts()
+        if len(parts) == 2 and parts[0] == "api" and parts[1] == "inject":
+            return self._api_inject()
+        if len(parts) == 2 and parts[0] == "api" and parts[1] == "quit":
+            return self._api_quit()
+        if len(parts) == 3 and parts[0] == "api":
+            action, round_id = parts[1], parts[2]
+            if action == "answer":
+                return self._api_answer(round_id)
+            if action == "open":
+                return self._api_open(round_id)
+            if action == "close":
+                return self._api_close(round_id)
+            if action == "done":
+                return self._api_done(round_id)
+        return self._json(404, {"ok": False, "error": "not found"})
+
+    # -- endpoints ---------------------------------------------------------
+    def _serve_static(self, name):
+        target = APP / name
+        if not target.is_file():
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        ctype = CONTENT_TYPES.get(target.suffix, "application/octet-stream")
+        return self._send(200, target.read_bytes(), ctype)
+
+    def _api_state(self):
+        return self._json(200, SERVICE.status())
+
+    def _api_round(self, round_id):
+        rd = round_dir(round_id) / "round.json"
+        if not rd.is_file():
+            return self._json(404, {"ok": False, "error": "round 不存在: %s" % round_id})
+        payload = {"ok": True, "round": read_json(rd),
+                   "result": read_json(round_dir(round_id) / "result.json")}
+        return self._json(200, payload)
+
+    def _api_inject(self):
+        raw = self._read_body()
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return self._json(400, {"ok": False, "code": EXIT_INVALID,
+                                    "error": "请求体不是合法 JSON: %s" % exc})
+        try:
+            data = validate_round(body.get("round"))
+        except ContractTooNew as exc:
+            return self._json(400, {"ok": False, "code": EXIT_CONTRACT, "error": str(exc)})
+        except InvalidRound as exc:
+            return self._json(400, {"ok": False, "code": EXIT_INVALID, "error": str(exc)})
+
+        round_id = data["round_id"]
+        atomic_write_text(round_dir(round_id) / "round.json",
+                          json.dumps(data, ensure_ascii=False, indent=2))
+        try:
+            pid = SERVICE.open_window(round_id)
+        except RuntimeError as exc:
+            return self._json(500, {"ok": False, "code": EXIT_SERVICE, "error": str(exc)})
+        except OSError as exc:
+            return self._json(500, {"ok": False, "code": EXIT_SERVICE,
+                                    "error": "启动窗口失败: %s" % exc})
+        pruned = prune_rounds(keep=round_id)
+        st = read_json(STATE) or {}
+        st["current_round"] = round_id
+        atomic_write_text(STATE, json.dumps(st, ensure_ascii=False, indent=2))
+        return self._json(200, {"ok": True, "round_id": round_id,
+                                "port": SERVICE.port, "pid": pid,
+                                "pruned": pruned})
+
+    def _api_answer(self, round_id):
+        rd = round_dir(round_id) / "round.json"
+        if not rd.is_file():
+            return self._json(404, {"ok": False, "error": "round 不存在: %s" % round_id})
+        raw = self._read_body()
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return self._json(400, {"ok": False, "error": "请求体不是合法 JSON: %s" % exc})
+        incoming = body.get("answers")
+        if not isinstance(incoming, dict):
+            return self._json(400, {"ok": False, "error": "缺少 answers 对象"})
+
+        round_data = read_json(rd) or {}
+        path = round_dir(round_id) / "result.json"
+        previous = read_json(path) or {}
+        answers = {
+            it["id"]: it.get("your_answer", "")
+            for it in previous.get("items", [])
+            if isinstance(it, dict) and "id" in it
+        }
+        for k, v in incoming.items():
+            if isinstance(v, str):
+                answers[k] = v
+
+        result = build_result(round_data, answers)
+        atomic_write_text(path, json.dumps(result, ensure_ascii=False, indent=2))
+        return self._json(200, {"ok": True, "updated_at": result["updated_at"]})
+
+    def _api_open(self, round_id):
+        if not (round_dir(round_id) / "round.json").is_file():
+            return self._json(404, {"ok": False, "error": "round 不存在: %s" % round_id})
+        try:
+            pid = SERVICE.open_window(round_id)
+        except RuntimeError as exc:
+            return self._json(500, {"ok": False, "error": str(exc)})
+        except OSError as exc:
+            return self._json(500, {"ok": False, "error": "启动窗口失败: %s" % exc})
+        st = read_json(STATE) or {}
+        st["current_round"] = round_id
+        atomic_write_text(STATE, json.dumps(st, ensure_ascii=False, indent=2))
+        return self._json(200, {"ok": True, "pid": pid, "port": SERVICE.port})
+
+    def _api_quit(self):
+        def _exit():
+            try:
+                SERVICE.close_all()
+            finally:
+                os._exit(0)
+
+        threading.Timer(0.2, _exit).start()
+        return self._json(200, {"ok": True, "pid": os.getpid()})
+
+    def _api_done(self, round_id):
+        rdir = round_dir(round_id)
+        path = rdir / "result.json"
+        if not path.is_file():
+            # 没作答也照样回收，否则空轮目录会一直留着
+            SERVICE.close_window(round_id)
+            shutil.rmtree(rdir, ignore_errors=True)
+            return self._json(404, {"ok": False, "code": EXIT_MISSING, "removed": True,
+                                    "error": "round %s 还没有作答数据；目录已回收" % round_id})
+        result = read_json(path)
+        SERVICE.close_window(round_id)
+        shutil.rmtree(rdir, ignore_errors=True)
+        return self._json(200, {"ok": True, "round_id": round_id,
+                                "removed": not rdir.exists(), "result": result})
+
+    def _api_close(self, round_id):
+        closed = SERVICE.close_window(round_id)
+        return self._json(200, {"ok": True, "closed": closed})
+
+
+def serve():
+    global SERVICE
+    if not APP.is_dir():
+        die(EXIT_SERVICE, "缺少 app 目录: %s" % APP)
+    existing = server_info()
+    if existing:
+        sys.stdout.write("study service already running on 127.0.0.1:%d (pid %s)\n"
+                         % (existing["port"], existing.get("pid")))
+        return
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.daemon_threads = True
+    port = httpd.server_address[1]
+    SERVICE = Service(port)
+
+    st = read_json(STATE) or {}
+    st.update({
+        "port": port,
+        "pid": os.getpid(),
+        "started_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    })
+    st.setdefault("current_round", None)
+    try:
+        atomic_write_text(STATE, json.dumps(st, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        die(EXIT_SERVICE,
+            "写不了状态目录 %s（%s）。若在 agent 沙箱里，请改为在你的终端执行 "
+            "`study serve`，或重新登录让自启生效。" % (STATE, exc))
+
+    import atexit
+    import signal
+
+    def _shutdown(*_):
+        try:
+            SERVICE.close_all()
+        finally:
+            os._exit(0)
+
+    atexit.register(SERVICE.close_all)
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    sys.stdout.write("study service on 127.0.0.1:%d (pid %d)\n" % (port, os.getpid()))
+    sys.stdout.flush()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def probe(port, timeout=1.5):
+    if not isinstance(port, int):
+        return None
+    try:
+        info = http_json("http://127.0.0.1:%d/api/state" % port, timeout=timeout)
+    except (urllib.error.URLError, OSError, json.JSONDecodeError, ValueError):
+        return None
+    return info if isinstance(info, dict) and info.get("running") else None
+
+
+def server_info():
+    """服务是否在跑，以 HTTP 健康检查为准（pid 检查在容器/命名空间里不可靠）。"""
+    st = read_json(STATE)
+    if not isinstance(st, dict):
+        return None
+    return probe(st.get("port"))
+
+
+
+def ensure_server():
+    """返回 (port, started_by_me)。"""
+    info = server_info()
+    if info:
+        return info["port"], False
+
+    SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(SERVER_LOG, "ab") as log:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "__serve"],
+            stdout=log,
+            stderr=log,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=str(PROGRAM_DIR),
+        )
+
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        time.sleep(0.15)
+        info = server_info()
+        if info:
+            return info["port"], True
+    tail = ""
+    try:
+        tail = SERVER_LOG.read_text(encoding="utf-8", errors="replace").strip()[-800:]
+    except OSError:
+        pass
+    die(EXIT_SERVICE, "本地服务启动失败（8s 内未就绪）%s"
+        % ("\n--- %s ---\n%s" % (SERVER_LOG.name, tail) if tail else ""))
+
+
+def cmd_inject(args):
+    if not args:
+        die(EXIT_MISSING, "用法: study inject <round.json>")
+    src = Path(args[0]).expanduser()
+    if not src.is_file():
+        die(EXIT_MISSING, "文件不存在: %s" % src)
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        die(EXIT_INVALID, "%s: 不是合法 JSON（%s）" % (src, exc))
+    except OSError as exc:
+        die(EXIT_MISSING, "读取失败: %s（%s）" % (src, exc))
+
+    try:
+        data = validate_round(data)
+    except ContractTooNew as exc:
+        die(EXIT_CONTRACT, "%s: %s" % (src.name, exc))
+    except InvalidRound as exc:
+        die(EXIT_INVALID, "%s: %s" % (src.name, exc))
+
+    round_id = data["round_id"]
+
+    info = server_info()
+    if info:
+        try:
+            resp = http_json("http://127.0.0.1:%d/api/inject" % info["port"],
+                             payload={"round": data})
+        except (urllib.error.URLError, OSError):
+            resp = None
+        if resp is not None:
+            if not resp.get("ok"):
+                die(resp.get("code") or EXIT_SERVICE, "注入失败: %s" % resp.get("error"))
+            pruned = resp.get("pruned") or []
+            if pruned:
+                sys.stderr.write(
+                    "study: 警告：注入了新轮，旧轮目录被清理：%s\n"
+                    "       这些轮次的作答（如果已经答了）没有交付过，已随目录删除。\n"
+                    % ", ".join(pruned))
+            print(json.dumps({
+                "ok": True,
+                "round_id": round_id,
+                "port": resp["port"],
+                "url": "http://127.0.0.1:%d/round/%s" % (resp["port"], round_id),
+                "items": len(data["items"]),
+                "written_by": "service",
+                "pruned": pruned,
+            }, ensure_ascii=False, indent=2))
+            return
+
+    try:
+        atomic_write_text(round_dir(round_id) / "round.json",
+                          json.dumps(data, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        die(EXIT_SERVICE,
+            "写不了 %s（%s）。本地服务似乎没在跑；请用户在自己的终端执行一次 "
+            "`%s serve`（或重新登录让自启生效），再重试。"
+            % (round_dir(round_id), exc, Path(__file__).resolve()))
+
+    port, started = ensure_server()
+    try:
+        resp = http_json("http://127.0.0.1:%d/api/open/%s" % (port, round_id), payload={})
+    except (urllib.error.URLError, OSError) as exc:
+        die(EXIT_SERVICE, "窗口打开失败: %s" % exc)
+    if not resp.get("ok"):
+        die(EXIT_SERVICE, "窗口打开失败: %s" % resp.get("error", "未知错误"))
+
+    pruned = prune_rounds(keep=round_id)
+    if pruned:
+        sys.stderr.write("study: 警告：清理了旧轮目录：%s\n" % ", ".join(pruned))
+    if started and sandbox_kill_risk():
+        sys.stderr.write(
+            "study: 注意：本次运行在 bwrap 沙箱内（--die-with-parent），"
+            "刚自启的后台服务会随本次调用结束被回收，窗口可能一闪而过。\n"
+            "       要让窗口常驻，先在自己的终端里运行一次 `%s serve`，再 inject。\n"
+            % (Path(__file__).resolve(),)
+        )
+
+    print(json.dumps({
+        "ok": True,
+        "round_id": round_id,
+        "port": port,
+        "url": "http://127.0.0.1:%d/round/%s" % (port, round_id),
+        "items": len(data["items"]),
+        "pruned": pruned,
+    }, ensure_ascii=False, indent=2))
+
+
+def cmd_read(args):
+    if not args:
+        die(EXIT_MISSING, "用法: study read <round_id>")
+    round_id = args[0]
+    path = round_dir(round_id) / "result.json"
+    if not path.is_file():
+        try:
+            shutil.rmtree(round_dir(round_id), ignore_errors=True)
+        except OSError:
+            pass
+        die(EXIT_MISSING, "round %s 还没有作答数据（目录已回收）" % round_id)
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+
+
+def cmd_done(args):
+    """读回这一轮并回收：关闭窗口、删除 rounds/<id>/。结果打到 stdout。"""
+    if not args:
+        die(EXIT_MISSING, "用法: study done <round_id>")
+    round_id = args[0]
+    info = server_info()
+    if info:
+        try:
+            resp = http_json("http://127.0.0.1:%d/api/done/%s" % (info["port"], round_id),
+                             payload={})
+        except (urllib.error.URLError, OSError):
+            resp = None
+        if resp is not None:
+            if not resp.get("ok"):
+                die(resp.get("code") or EXIT_SERVICE, resp.get("error", "回收失败"))
+            sys.stdout.write(json.dumps(resp.get("result"), ensure_ascii=False, indent=2))
+            sys.stderr.write("study: 已回收 rounds/%s（窗口已关，文件已删）\n" % round_id)
+            return
+
+    path = round_dir(round_id) / "result.json"
+    if not path.is_file():
+        try:
+            shutil.rmtree(round_dir(round_id), ignore_errors=True)
+        except OSError:
+            pass
+        die(EXIT_MISSING, "round %s 还没有作答数据（目录已回收）" % round_id)
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+    try:
+        shutil.rmtree(round_dir(round_id))
+    except OSError:
+        die(EXIT_SERVICE, "本地服务未运行，且删不掉 %s；请先 study serve 再重试"
+            % round_dir(round_id))
+    sys.stderr.write("study: 已回收 rounds/%s\n" % round_id)
+
+
+def cmd_close(args):
+    if not args:
+        die(EXIT_MISSING, "用法: study close <round_id>")
+    round_id = args[0]
+    info = server_info()
+    if not info:
+        die(EXIT_MISSING, "本地服务未运行，没有可关闭的窗口")
+    try:
+        resp = http_json("http://127.0.0.1:%d/api/close/%s" % (info["port"], round_id),
+                         payload={})
+    except (urllib.error.URLError, OSError) as exc:
+        die(EXIT_SERVICE, "关闭失败: %s" % exc)
+    print(json.dumps({"ok": True, "round_id": round_id,
+                      "closed": bool(resp.get("closed"))}, ensure_ascii=False, indent=2))
+
+
+def cmd_stop(_args):
+    info = server_info()
+    if not info:
+        print(json.dumps({"ok": True, "stopped": False, "reason": "服务未运行"},
+                         ensure_ascii=False, indent=2))
+        return
+    try:
+        http_json("http://127.0.0.1:%d/api/quit" % info["port"], payload={})
+    except (urllib.error.URLError, OSError) as exc:
+        die(EXIT_SERVICE, "停止失败: %s" % exc)
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        if server_info() is None:
+            print(json.dumps({"ok": True, "stopped": True, "port": info["port"]},
+                             ensure_ascii=False, indent=2))
+            return
+        time.sleep(0.1)
+    die(EXIT_SERVICE, "服务没有在 3s 内退出（端口 %d）" % info["port"])
+
+
+def cmd_status(_args):
+    info = server_info()
+    if not info:
+        print(json.dumps({"running": False, "state_file": str(STATE)}, ensure_ascii=False, indent=2))
+        return
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+USAGE = """study — 通用答题系统
+
+  study inject <round.json>   校验、落盘、确保服务在跑、拉起窗口
+  study read   <round_id>     打印当前 result.json（只读，可反复读）
+  study done   <round_id>     读回 + 关窗 + 删除该轮（交付即回收）
+  study close  <round_id>     关闭该轮窗口
+  study status                服务状态
+  study stop                  停止本地服务（会关闭窗口）
+  study serve                 前台常驻服务（inject 发现没有服务时用它自启的同一入口；
+                              若你的环境会回收后台进程，就手动开一个终端跑它）
+"""
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        sys.stdout.write(USAGE)
+        return EXIT_OK
+    cmd = argv[1]
+    rest = argv[2:]
+    if cmd == "__serve":
+        serve()
+        return EXIT_OK
+    if cmd == "inject":
+        return cmd_inject(rest)
+    if cmd == "read":
+        return cmd_read(rest)
+    if cmd == "close":
+        return cmd_close(rest)
+    if cmd == "done":
+        return cmd_done(rest)
+    if cmd == "status":
+        return cmd_status(rest)
+    if cmd == "serve":
+        serve()
+        return EXIT_OK
+    if cmd == "stop":
+        return cmd_stop(rest)
+    die(EXIT_MISSING, "未知命令 %r\n%s" % (cmd, USAGE))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv) or 0)

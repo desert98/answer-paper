@@ -1,0 +1,47 @@
+{
+  "contract": 1,
+  "round_id": "2026-12-01-r01",
+  "title": "第 1 轮 · do/make 与 used to",
+  "items": [
+    {
+      "id": "q1",
+      "type": "choice",
+      "prompt": "We need to ___ a decision about the budget by Friday.",
+      "options": ["make", "do", "give"],
+      "key": "make"
+    },
+    {
+      "id": "q2",
+      "type": "choice",
+      "prompt": "She always ___ the housework before breakfast.",
+      "options": ["makes", "does", "gets"],
+      "key": "does"
+    },
+    {
+      "id": "q3",
+      "type": "fill",
+      "prompt": "I ___ live in Osaka, but I moved back last year.",
+      "key": "used to",
+      "accept": ["Used to", "used to"]
+    },
+    {
+      "id": "q4",
+      "type": "fill",
+      "prompt": "Can you ___ (make/do) me a favour and close the window?",
+      "key": "do"
+    },
+    {
+      "id": "q5",
+      "type": "sentence",
+      "prompt": "用 **make a decision** 加 **because** 写一句你的真实经历。",
+      "target": "make a decision + because"
+    },
+    {
+      "id": "q6",
+      "type": "essay",
+      "prompt": "写一次你不得不改变计划的事，100–140 词。",
+      "min_words": 100,
+      "reference": null
+    }
+  ]
+}

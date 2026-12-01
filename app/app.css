@@ -1,0 +1,224 @@
+:root {
+  --paper: #faf4e6;        /* 柔和米黄，不刺眼 */
+  --ink: #2f2b24;
+  --muted: #8d8371;
+  --line: #ded3bd;
+  --line-focus: #b9a37f;
+
+  /* 题目：衬线体（中文落到 Noto Serif CJK SC / 宋体类，拉丁落到 Noto Serif / Georgia） */
+  --font-prompt: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC",
+    "Noto Serif", Georgia, "Times New Roman", serif;
+
+  /* 作答：宋体 */
+  --font-answer: "SimSun", "Songti SC", "\5B8B\4F53", "Times New Roman",
+    "Liberation Serif", "Noto Serif CJK SC", serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--font-prompt);
+}
+
+#meta {
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 40px 28px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+
+#title { color: #6b6252; }
+
+#round::before {
+  content: "·";
+  margin-right: 12px;
+}
+
+#paper {
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 24px 28px 120px;
+  flex: 1 0 auto;
+}
+
+.item {
+  margin: 0 0 40px;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 150ms ease-out, transform 150ms ease-out;
+}
+
+.item.shown {
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .item { opacity: 1; transform: none; transition: none; }
+}
+
+.prompt {
+  font-family: var(--font-prompt);
+  font-size: 17px;
+  line-height: 1.85;
+  margin: 0 0 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.prompt .num {
+  color: var(--muted);
+  font-size: 13px;
+  margin-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.prompt b { font-weight: 600; }
+
+.prompt code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.92em;
+  background: rgba(0, 0, 0, 0.05);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.answer { margin: 0; }
+
+/* choice（选项属于题目，用衬线体） */
+.options { display: flex; flex-direction: column; gap: 10px; }
+
+.option {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-family: var(--font-prompt);
+  font-size: 16px;
+  line-height: 1.6;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.option input[type="radio"] {
+  margin: 0;
+  accent-color: #8a7d63;
+  transform: translateY(1px);
+  flex: none;
+}
+
+.option .letter {
+  color: var(--muted);
+  font-size: 13px;
+  min-width: 1.1em;
+}
+
+/* 题干内联填空：横线本身就是可编辑区域，答案长了自然换行，始终整段可见。
+   用纯 inline（不是 inline-block）：题干文字能顺着横线继续排；
+   空横线的宽度靠真实文本节点（占位 nbsp），不用 ::before 伪元素——
+   伪元素里浏览器不画光标，点上去像没反应。 */
+.prompt .blank {
+  font-family: var(--font-answer);
+  font-size: 17px;
+  line-height: 1.75;
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  padding: 0 0.3em;
+  margin: 0 0.2em;
+  white-space: pre-wrap;
+  word-break: break-word;
+  outline: none;
+  caret-color: var(--ink);
+  cursor: text;
+}
+
+.prompt .blank:focus { border-bottom-color: var(--line-focus); }
+
+/* fill 兜底：题干里没有横线时才另起一行 */
+.fill {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-answer);
+  font-size: 17px;
+  line-height: 1.7;
+  padding: 8px 2px;
+  outline: none;
+  border-radius: 0;
+}
+
+.fill:focus { border-bottom-color: var(--line-focus); }
+
+/* sentence / essay —— 作答，宋体 */
+.prose {
+  width: 100%;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-answer);
+  font-size: 16px;
+  line-height: 1.9;
+  padding: 12px 14px;
+  outline: none;
+  border-radius: 2px;
+  resize: vertical;
+}
+
+.prose:focus { border-color: var(--line-focus); }
+
+.sentence { min-height: 84px; }
+.essay { min-height: 240px; }
+
+.answer-meta {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  gap: 10px;
+  font-family: var(--font-prompt);
+}
+
+.hint {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--muted);
+  font-family: var(--font-prompt);
+}
+
+#footer {
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 0 28px 24px;
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 20px;
+}
+
+.message {
+  color: #6b6252;
+  font-size: 15px;
+  line-height: 1.9;
+}

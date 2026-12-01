@@ -1,0 +1,9 @@
+# 模板：install.sh 会把 Exec= 改写成安装后的真实路径再拷到 ~/.config/autostart/
+[Desktop Entry]
+Type=Application
+Name=study 答题服务
+Comment=通用答题系统本地服务（供 study 工具与 skill 使用）
+Exec=study serve
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
+Terminal=false

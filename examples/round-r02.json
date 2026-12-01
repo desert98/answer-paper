@@ -1,0 +1,1 @@
+{"contract": 1, "round_id": "r2-ok", "title": "第 2 轮 · get 与 go", "items": [{"id": "q1", "type": "choice", "prompt": "We need to ___ a decision about the budget by Friday.", "options": ["make", "do", "give"], "key": "make"}, {"id": "q4", "type": "fill", "prompt": "Can you ___ (make/do) me a favour and close the window?", "key": "do"}]}
