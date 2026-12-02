@@ -130,6 +130,10 @@ study done   2026-12-01-r01            # 读回结果 + 关窗 + 删除该轮
 （`running` / `port` / `current_round` / `windows`，`round_id` / `url` / `pruned`）；错误只走 stderr 和退出码，
 不会混进结果。`study read` / `study done` 的 stdout 就是完整的 `result.json`，可以直接 `json.loads`。
 
+**复盘输出也有固定形状**：`skill/SKILL.md` 要求每轮结束先给结论，再按「变化 → 错处（最多 5 条）→
+当前状态 → 下一轮练什么 → 最后一个动作」输出，并限制客套、旁支和长篇列表。这样用户不必从一大段
+分析里自己找重点，也符合短时工作记忆和「先做起来」的学习节奏。
+
 接入不带 skill 机制的 agent 时，把 `skill/SKILL.md` 作为工具说明或 system prompt 喂进去即可，工具本身不依赖 DSH。
 
 ## round.json
